@@ -1,0 +1,289 @@
+% Reproduction & extension study of SubspaceAD, formatted with the MCG-NKU CVPR template.
+% Compile: pdflatex main && bibtex main && pdflatex main && pdflatex main
+
+\documentclass[final]{cvpr}
+%\documentclass[review]{cvpr}
+
+\usepackage{times}
+\usepackage{epsfig}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+
+% If you comment hyperref and then uncomment it, you should delete
+% egpaper.aux before re-running latex.
+\usepackage[pagebackref,breaklinks,colorlinks]{hyperref}
+
+\def\cvprPaperID{****} % *** Enter the Paper ID here
+\def\confName{CVPR}
+\def\confYear{2026}
+\graphicspath{{./figs/}}
+
+\begin{document}
+
+%%%%%%%%% TITLE
+\title{Category-Adaptive PCA Rank Selection for Training-Free Few-Shot\\Industrial Anomaly Detection: A Reproduction and Extension Study of SubspaceAD}
+
+\author{Xinli Wang\\
+Beijing University of Posts and Telecommunications\\
+{\tt\small wxlzncat@bupt.edu.cn}
+}
+\maketitle
+
+%%%%%%%%% ABSTRACT
+\begin{abstract}
+SubspaceAD is a training-free few-shot anomaly detection method that projects DINOv2 patch features of test images onto a PCA subspace fitted on few normal images and scores reconstruction residuals. Its subspace dimensionality is controlled by a single hyperparameter: a cumulative explained-variance (EV) threshold $\eta$ applied identically to every category. We first reproduce SubspaceAD under constrained hardware (DINOv2-Base at $448^2$ instead of Giant at $672^2$), obtaining $0.9566\pm0.0125$ image AUROC on MVTec-AD and $0.8815\pm0.0081$ on VisA. We then empirically analyze the fixed threshold: the implied rank varies by up to $1.55\times$ across MVTec categories, and image-level accuracy depends on the category-specific spectral structure in ways a global threshold cannot capture. We study three category-adaptive rank selectors: two spectral criteria (participation ratio, Marchenko--Pastur) and a pseudo-anomaly-driven criterion that generates CutPaste anomalies, fits PCA on a held-in split, and selects the candidate $\eta$ maximizing a $d'$ separability score subject to an out-of-sample AUROC constraint. The pseudo criterion is the only selector whose chosen rank truly adapts per category (from $k{=}1$ to $k{=}720$), matching baseline accuracy ($0.9541\pm0.0172$ MVTec, $0.8842\pm0.0060$ VisA) while requiring no global tuning; spectral baselines show that naive spectral criteria either fail (PR, $-5.6$pt) or are competitive yet non-adaptive (MP). We document failure cases, grid saturation, and the design pitfalls encountered while iterating on the proxy criterion.
+\end{abstract}
+
+%%%%%%%%% BODY TEXT
+\section{Introduction}
+
+Industrial anomaly detection (AD) aims to identify defective products and localize their defects using only normal images for reference. In the practically relevant few-shot regime, only a handful of normal samples per category are available, which rules out approaches that fit large memory banks or train reconstruction networks. A successful family of methods therefore \emph{reuses} self-supervised vision backbones: patch features are extracted with a frozen network, a model of normality is built from few shots, and anomalies are scored as deviations from that model~\cite{roth2022patchcore,jeong2023winclip,damm2024anomalydino}.
+
+SubspaceAD~\cite{subspacead2026} is a representative training-free method in this family. It extracts DINOv2~\cite{oquab2023dinov2,darcet2023registers} patch features from augmented views of a few normal images, fits a PCA subspace to them, and scores test tokens by their reconstruction residual outside the subspace. The entire pipeline involves no gradient-based training, which makes it attractive for deployment and reproduction.
+
+One design choice, however, deserves scrutiny. The subspace dimensionality is selected by a \emph{cumulative explained-variance threshold} $\eta$ (\texttt{pca\_ev}), set to a single global value ($\eta=0.99$ in the original configuration) and applied to every category. This implicitly assumes that all industrial categories share the same effective dimensionality of normal appearance. Categories with heterogeneous textures, alignment, or lighting may require very different ranks---and since the rank jointly controls how much normal variation is absorbed and how much anomalous signal survives, a mismatched rank can directly hurt accuracy.
+
+This paper is a reproduction-and-extension study with three goals: (i)~\emph{reproduce} SubspaceAD faithfully under hardware constraints far below the original configuration; (ii)~\emph{quantify} the limitation of the fixed EV threshold empirically; (iii)~\emph{evaluate} category-adaptive rank selection against meaningful baselines, including a negative control. Our contributions are:
+\begin{itemize}
+\item A faithful, fully training-free reproduction of SubspaceAD (DINOv2-Base, $448^2$, 1-shot) on MVTec-AD~\cite{bergmann2019mvtec} and VisA~\cite{zou2022visa}, 3 seeds, with honest analysis of the gap to the original Giant/$672^2$ configuration.
+\item An empirical analysis of the fixed threshold: the implied rank varies $1.55\times$ across categories, and image-level variance dominates pixel-level variance, tying accuracy to category-specific spectral structure.
+\item A family of category-adaptive rank selectors: two spectral baselines (participation ratio and Marchenko--Pastur) serving as a failure case and a strong-but-non-adaptive control, and a \emph{pseudo-anomaly-driven} criterion that selects $\eta$ per category using CutPaste~\cite{li2021cutpaste} anomalies, a leave-images-out protocol, and a $d'$-separability objective under an AUROC constraint---without ever touching real anomaly labels.
+\item A transparent account of the criterion-design process: four failure modes (objective mismatch, in-sample saturation, trivial separability, rank-statistic quantization) and how each was diagnosed and fixed.
+\end{itemize}
+
+Our results are deliberately honest: the proposed criterion \emph{matches} but does not exceed baseline accuracy. Its value lies in being the only method that genuinely adapts the rank per category (selected $k$ spans $1$ to $720$), in producing interpretable per-category decisions, and in clearly delimiting where adaptation helps and where it does not.
+
+\section{Related Work}
+
+\noindent\textbf{Few-shot industrial anomaly detection.}
+Patch-level memory methods such as PatchCore~\cite{roth2022patchcore} achieve strong results but rely on large feature banks. WinCLIP~\cite{jeong2023winclip} leverages language--image pretraining with windowed hypothesis for few-shot scoring. AnomalyDINO~\cite{damm2024anomalydino} shows that DINOv2 features enable competitive training-free few-shot AD via nearest-neighbor scoring. SubspaceAD~\cite{subspacead2026} takes a complementary route: instead of memorizing patch features, it models normal appearance with a low-dimensional linear subspace, making the model size a single scalar $k$.
+
+\noindent\textbf{Pseudo-anomaly synthesis.}
+CutPaste~\cite{li2021cutpaste} introduced self-supervised anomaly detection by pasting random patches to synthesize defects. We borrow its augmentation as a \emph{criterion signal} rather than a training signal: pseudo anomalies are used only to evaluate candidate subspaces, keeping the pipeline training-free.
+
+\noindent\textbf{Statistical rank selection.}
+Choosing the number of principal components is a classical problem. The participation ratio~\cite{delgiudice2021pr} estimates effective dimensionality from the spectrum shape; the Marchenko--Pastur law~\cite{johnstone2001mp} provides a noise-floor cutoff under a spiked-covariance model; parallel analysis~\cite{horn1965parallel} compares eigenvalues against random-matrix references. We evaluate two of these as spectral baselines and show that spectrum-only criteria are insufficient for reconstruction-based AD, motivating pseudo-anomaly supervision.
+
+\section{Reproducing SubspaceAD}
+
+\subsection{Pipeline}
+
+For each category, SubspaceAD extracts frozen DINOv2 patch features from $K$ normal images (1-shot) plus $A=30$ augmented views per image (random rotation), producing $N$ tokens $\{x_i\}\subset\mathbb{R}^{d}$ ($d{=}768$, $32{\times}32{=}1024$ tokens per image). A two-pass streaming PCA computes the mean, covariance, and eigendecomposition $\{\lambda_j, v_j\}_{j=1}^{d}$. The subspace rank $k$ is selected as the smallest $k$ whose cumulative explained variance $C(k)=\sum_{j\le k}\lambda_j / \sum_j \lambda_j$ reaches a global threshold $\eta$:
+\begin{equation}
+k \;=\; \min\{\, j : C(j) \ge \eta \,\}.
+\label{eq:ev}
+\end{equation}
+A test token $x$ is scored by its residual outside the subspace (reconstruction scoring), and token scores are aggregated to image and pixel maps with a top-1\% mean rule (mtop1p). All metrics are computed without any threshold tuning (image AUROC, image AUPR, pixel AUROC, AU-PRO with the FPR$\le$0.3 convention).
+
+\subsection{Reproduction setup and gap to the original}
+
+The original configuration uses DINOv2-Giant at $672^2$ resolution. Our machine (RTX 4050 Laptop, 6\,GB VRAM) cannot fit that configuration; we therefore reproduce with DINOv2-Base (with registers) at $448^2$, batch size 1, using the last 7 transformer layers mean-aggregated, and report 3 seeds $\{42, 0, 1\}$. Two dataset-format issues had to be resolved first: the local MVTec-AD copy was a FiftyOne export that we converted back to the canonical layout (5\,354 images, 1\,258 masks, all verified), and VisA was reorganized into the 1cls layout with the official tool.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+ & MVTec-AD & VisA \\
+\midrule
+Image AUROC & $0.9566\pm0.0125$ & $0.8815\pm0.0081$ \\
+Image AUPR  & $0.9715$ & -- \\
+Pixel AUROC & $0.9675$ & $0.9778$ \\
+AU-PRO      & $0.9266$ & $0.9176$ \\
+\bottomrule
+\end{tabular}
+\caption{Reproduced SubspaceAD baseline ($\eta=0.99$, DINOv2-Base/$448^2$, 1-shot, 3 seeds mean$\pm$std). The original paper reports $\approx$97\%+ image AUROC on MVTec-AD with Giant/$672^2$; the remaining gap is attributable to the backbone/resolution downgrade, not to the method.}
+\label{tab:baseline}
+\end{table}
+
+Table~\ref{tab:baseline} shows the reproduced baseline. Image-level results are consistent across seeds at the dataset level, but \emph{per-category} variance is large (e.g., capsule $0.8178\pm0.1215$ across seeds), a point we return to in Sec.~\ref{sec:failures}.
+
+\subsection{Why the fixed threshold is limiting}
+\label{sec:limitation}
+
+Although all categories use the same $\eta=0.99$, the implied rank differs by up to $1.55\times$ across MVTec categories (transistor $k{=}354$ vs.{} cable $k{=}547$, seed 42), and the pixel metrics are uniformly strong ($\ge$0.95 pixel AUROC for nearly all categories) while image-level accuracy varies widely (0.66--1.00). This pattern indicates that (i) the spectral structure of normal appearance is category-dependent, so a global threshold imposes heterogeneous operating points; and (ii) the bottleneck is image-level aggregation under 1-shot sampling, which a category-appropriate rank may partially alleviate. This motivates replacing the single global $\eta$ with a per-category selection rule.
+
+\section{Category-Adaptive Rank Selection}
+\label{sec:method}
+
+We keep Eq.~\eqref{eq:ev} as the selection mechanism and replace the constant threshold $\eta$ with a per-category value chosen by a criterion that sees only normal data. We study two spectrum-only baselines and one pseudo-anomaly-driven criterion.
+
+\subsection{Spectral baselines}
+
+\noindent\textbf{Participation ratio (PR).}
+$ k_{\mathrm{PR}} = \lceil (\sum_j \lambda_j)^2 / \sum_j \lambda_j^2 \rceil $,
+an effective-dimensionality estimate dominated by the spectral head. It is hyperparameter-free.
+
+\noindent\textbf{Marchenko--Pastur (MP).}
+The spectral tail (top 10\% of dimensions) estimates the noise level $\hat\sigma^2$, and components are kept while $\lambda_j > \hat\sigma^2 (1+\sqrt{p/n})^2$, the MP edge of the bulk under the spiked-covariance model, where $p{=}768$ and $n$ is the token count.
+
+\subsection{Pseudo-anomaly-driven selection}
+\label{sec:pseudo}
+
+Spectrum-only criteria never consult what the detector must actually do: separate anomalous tokens from normal ones. We therefore construct a proxy validation set \emph{without labels}:
+
+\noindent\textbf{(1) Pseudo anomalies.}
+For each of the $K$ normal images, generate $P{=}8$ CutPaste images: a random rectangular patch ($3\%$--$10\%$ of the image width/height) is cut and pasted at a random location, after applying the same rotation augmentation used for fitting. Patch size controls anomaly subtlety; too-large patches create trivially separable outliers (Sec.~\ref{sec:lessons}).
+
+\noindent\textbf{(2) Leave-images-out protocol.}
+With $N_{\mathrm{img}}$ augmented normal images, we hold in $N_{\mathrm{img}}-n_{\mathrm{hold}}$ images for PCA fitting and hold out $n_{\mathrm{hold}} = \max(2, \min(N_{\mathrm{img}}/5, N_{\mathrm{img}}-2))$ images \emph{never seen by the candidate PCA}. Scoring held-out normals against a PCA fitted on the same images would saturate any separability criterion, because larger $k$ always memorizes training data better (Sec.~\ref{sec:lessons}). The final model is refitted on \emph{all} normal data with the selected $\eta$.
+
+\noindent\textbf{(3) Candidate scoring.}
+For each candidate $\eta$ on a grid (default $0.90, 0.95, 0.97, 0.99, 0.995, 0.999$), we slice the full eigen-decomposition to rank $k(\eta)$ (no refitting), score held-out normal images and pseudo-anomaly images with the same scoring and aggregation used at test time, and compute two separability statistics: the rank-based AUROC and the standardized mean gap
+\begin{equation}
+d'(\eta) \;=\; \frac{\mu_{\mathrm{pseudo}}(s) - \mu_{\mathrm{normal}}(s)}{\sigma_{\mathrm{normal}}(s) + \varepsilon},
+\label{eq:dprime}
+\end{equation}
+where $s$ denotes image-level scores.
+
+\noindent\textbf{(4) Selection rule.}
+The criterion must survive small validation sets (6 held-out images $\times$ 8 pseudo anomalies $=$ 48 pairs), where AUROC is quantized to multiples of $1/48$ and ties are frequent. We therefore select
+\begin{equation}
+\eta^\star = \arg\max_{\eta:\, \mathrm{AUROC}(\eta)\,\ge\,\tau} d'(\eta), \qquad \tau = 0.95,
+\label{eq:rule}
+\end{equation}
+i.e., among candidates that separate the proxy classes at least weakly, take the one maximizing the continuous $d'$ score. If no candidate reaches $\tau$, we fall back to the global argmax of $d'$ with a warning. AUROC guards the \emph{ordering} of scores; $d'$ guards their \emph{magnitude}, and its continuous nature provides the resolution that the quantized AUROC lacks. Figure~\ref{fig:criterion} shows the resulting criterion curve: $d'$ is low at small $k$ (underfitting: normals themselves reconstruct poorly), peaks at an interior candidate, and drops again at large $k$ (the subspace begins to absorb the pasted defects), exactly the behavior the leave-images-out protocol is designed to expose.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{criterion_curve}
+\caption{Criterion curves for the capsule category (1-shot, seed 42). Blue: proxy AUROC (left axis); red: $d'$ separability (right axis); dotted line: constraint $\tau$. The AUROC is quantized (48 evaluation pairs) and nearly flat, while $d'$ exhibits a clear interior peak at $\eta{=}0.995$ ($k{=}553$); the selection rule Eq.~\eqref{eq:rule} picks the peak. Bottom labels show each candidate's implied rank.}
+\label{fig:criterion}
+\end{figure}
+
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Setup}
+
+All methods share the identical reproduction configuration of Sec.~\ref{sec:limitation} (backbone, resolution, layers, 1-shot, 30 augmentations, scoring, aggregation); only the rank-selection rule differs, so the comparison isolates the criterion. Seeds $\{42,0,1\}$; MVTec-AD (15 categories) and VisA (12 categories). PR/MP on VisA were run with seed 42 only (\dag\ in tables) due to compute budget; all other cells use 3 seeds.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{lccccccc}
+\toprule
+ & & \multicolumn{3}{c}{MVTec-AD} & \multicolumn{3}{c}{VisA} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Method & selected $k$ & Image AUROC & Pixel AUROC & AU-PRO & Image AUROC & Pixel AUROC & AU-PRO \\
+\midrule
+fixed $\eta=0.99$ & 354--547 & $\mathbf{0.9566\pm0.0125}$ & $0.9675$ & $0.9266$ & $0.8815\pm0.0081$ & $\mathbf{0.9778}$ & $\mathbf{0.9176}$ \\
+PR            & 11--22   & $0.9007\pm0.0055$ ($-5.6$) & $0.9448$ & $0.8907$ & $0.7566$\,\dag ($-12.5$) & $0.9294$\,\dag & $0.7979$\,\dag \\
+MP            & 641--708 & $0.9546\pm0.0157$ ($-0.2$) & $0.9668$ & $0.9273$ & $\mathbf{0.8976}$\,\dag ($+1.6$) & $0.9774$\,\dag & $0.9116$\,\dag \\
+pseudo        & \textbf{1--720} & $0.9541\pm0.0172$ ($-0.2$) & $0.9674$ & $0.9274$ & $0.8842\pm0.0060$ ($+0.3$) & $0.9772$ & $0.9141$ \\
+\bottomrule
+\end{tabular}
+\caption{Main comparison (image AUROC: 3-seed mean$\pm$std; parenthesized deltas in points vs.\ the fixed-$\eta$ baseline). PR collapses, MP matches the baseline while keeping nearly all components and barely varying across categories, and pseudo matches the baseline while selecting genuinely category-dependent ranks. \dag: single seed (42).}
+\label{tab:main}
+\end{table*}
+
+\subsection{Main results}
+
+Table~\ref{tab:main} summarizes the four-way comparison. Three findings:
+
+\noindent\textbf{Naive spectral criteria are not viable rank selectors for reconstruction-based AD.}
+PR keeps only 11--22 components. DINOv2 spectra of industrial categories are head-dominated, so the participation ratio measures the dimensionality of dominant variation, not the dimensionality needed to \emph{reconstruct} normal appearance; accuracy collapses on both datasets (screw $0.58$ image AUROC on MVTec). This is a useful negative control: a criterion that is standard in other domains fails here.
+
+\noindent\textbf{MP is competitive but not adaptive.}
+MP keeps 641--708 of 768 components and its edge is nearly identical for every category---the estimated noise floor saturates the bound, so MP is effectively a fixed rank in disguise. It slightly improves VisA over the baseline ($+1.6$pt, driven by macaroni2 $0.559{\to}0.757$ and pcb2 $0.618{\to}0.803$ on seed 42), confirming that \emph{some} headroom exists from choosing larger subspaces for fine-textured categories, but MP reaches that operating point uniformly rather than adaptively.
+
+\noindent\textbf{The pseudo criterion matches accuracy while adapting.}
+Pseudo is the only method whose selected rank differs dramatically across categories (Fig.~\ref{fig:selk}): from $k{=}1$ (transistor) to $k{=}720$ (cable). Its accuracy matches the fixed threshold on both datasets within seed noise. We consider this the honest headline: adaptation per se does not buy accuracy on these benchmarks, but it does buy interpretable, per-category operating points without a global tuning knob---and in specific categories it produces clear decisions (capsule, the baseline's most unstable category, selects $\eta{=}0.995$ and reaches $0.9573$ on seed 42 vs.\ a $0.8178{\pm}0.1215$ baseline; transistor selects a 1-dimensional subspace and still reaches $0.9142$, $+4.6$pt over the baseline mean).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{selected_k}
+\caption{Selected rank per category on MVTec-AD (seed 42): bars are the pseudo criterion's per-category choice (log scale); blue dashes mark the fixed-$\eta$ baseline's implied rank. The criterion spans three orders of magnitude, and the majority of categories saturate the grid upper bound $\eta{=}0.999$---evidence that the default grid is too narrow for reconstruction-based AD (Sec.~\ref{sec:failures}).}
+\label{fig:selk}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccc}
+\toprule
+ & \multicolumn{2}{c}{pseudo (seed 42)} & fixed $\eta=0.99$ \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-4}
+Category & $\eta^\star$ ($k$) & I-AUROC & I-AUROC \\
+\midrule
+bottle      & 0.999 (687) & $0.9995\pm0.0009$ & $0.9995\pm0.0009$ \\
+cable       & 0.999 (720) & $0.9245\pm0.0214$ & $0.9227\pm0.0114$ \\
+capsule     & 0.995 (562) & $0.8219\pm0.1460$ & $0.8178\pm0.1215$ \\
+carpet      & 0.999 (694) & $1.0000\pm0.0000$ & $1.0000\pm0.0000$ \\
+grid        & 0.999 (696) & $0.9995\pm0.0005$ & $0.9997\pm0.0005$ \\
+hazelnut    & \textbf{0.900 (74)} & $0.8948\pm0.1758$ & $0.9462\pm0.0657$ \\
+leather     & 0.999 (694) & $1.0000\pm0.0000$ & $1.0000\pm0.0000$ \\
+metal\_nut  & 0.995 (592) & $0.9980\pm0.0021$ & $0.9984\pm0.0013$ \\
+pill        & 0.990 (481) & $0.9665\pm0.0098$ & $0.9681\pm0.0095$ \\
+screw       & 0.990 (431) & $0.8694\pm0.0247$ & $0.8732\pm0.0320$ \\
+tile        & 0.999 (708) & $0.9970\pm0.0030$ & $0.9994\pm0.0010$ \\
+toothbrush  & 0.970 (334) & $0.9750\pm0.0074$ & $0.9713\pm0.0080$ \\
+transistor  & \textbf{0.900 (1)} & $0.8868\pm0.0340$ & $0.8680\pm0.0366$ \\
+wood        & 0.990 (486) & $0.9904\pm0.0089$ & $0.9976\pm0.0022$ \\
+zipper      & 0.999 (701) & $0.9886\pm0.0082$ & $0.9865\pm0.0058$ \\
+\midrule
+Average     &            & $0.9541\pm0.0172$ & $0.9566\pm0.0125$ \\
+\bottomrule
+\end{tabular}
+\caption{Per-category results on MVTec-AD: pseudo criterion's selected $\eta^\star$ and rank (seed 42), image AUROC of pseudo (3-seed mean$\pm$std), and the fixed-$\eta$ baseline (3-seed mean$\pm$std). Bold rows are the two strongest adaptation cases.}
+\label{tab:percat}
+\end{table}
+
+\subsection{Criterion-design lessons}
+\label{sec:lessons}
+
+The pseudo criterion did not work on the first attempt. We document the iteration because each failure mode is instructive for any proxy-evaluation design (Table~\ref{tab:iteration}; capsule smoke test, same 1-shot image throughout, baseline smoke reference $0.6857$).
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{0.06\linewidth}p{0.30\linewidth}p{0.24\linewidth}p{0.30\linewidth}}
+\toprule
+Ver. & Criterion & Behavior & Diagnosis \\
+\midrule
+V1 & token-level AUROC, argmax & monotone in $k$, hits $\eta{=}0.999$; I-AUROC $0.6897$ & token separability grows with $k$; objective mismatch with image-level scoring \\
+V2 & image-level AUROC, argmax & all AUROC $=1.0$, tie $\to\eta{=}0.90$; $0.6199$ & in-sample: normals scored against PCA fitted on the same tokens; larger $k$ memorizes \\
+V3 & $+$ leave-images-out (80/20 split) & still all $1.0$; $0.6199$ & CutPaste patches (10--25\% of image) too coarse; task trivially separable at every $k$ \\
+V4 & $+$ AUROC$\ge\tau$ constraint, max-$k$; finer patches (3--10\%) & AUROC $\in\{0.979, 1.0\}$, tie $\to k{=}694$; $0.6677$ & AUROC on 48 pairs is quantized to 1-swap resolution; noise masks the signal \\
+V5 & $+$ $d'$ argmax under constraint (Eq.~\eqref{eq:rule}) & interior peak $\eta{=}0.995$ ($k{=}553$); $0.6454$ & working criterion (Fig.~\ref{fig:criterion}); peak platform coincides with the original $\eta{=}0.99$ \\
+\bottomrule
+\end{tabular}
+\caption{Iteration history of the proxy criterion (capsule smoke test, identical k-shot image). Each row inherits all previous fixes; the final I-AUROC differences between versions are within 1-shot sampling noise---the decisive evidence is the shape of the criterion curve, not a single-category metric.}
+\label{tab:iteration}
+\end{table}
+
+Three lessons generalize. First, \emph{evaluate the proxy at the same granularity as the objective}: token-level separability behaved oppositely to image-level accuracy. Second, \emph{any in-sample metric is a lower bound on overfitting}: the leave-images-out split is what makes ``too large $k$'' visible. Third, \emph{rank statistics saturate on small validation sets}: AUROC's resolution is one swap pair; a continuous statistic ($d'$) restores the signal that the discrete statistic quantizes away.
+
+\subsection{Failure cases and limitations}
+\label{sec:failures}
+
+We report the cases where adaptation did \emph{not} help, with the same prominence as the successes.
+
+\noindent\textbf{The criterion itself has variance.}
+On hazelnut (seed 1), the criterion selects a small rank ($\eta{=}0.900$) and image AUROC collapses to $0.6918$ (baseline mean $0.9462$), dragging the pseudo mean to $0.8948\pm0.1758$. With only 25 held-in / 6 held-out images, the proxy evaluation is itself a noisy estimator, and a wrong selection cannot recover---there is no mechanism to hedge once $\eta^\star$ is committed. Capsule's cross-seed spread under pseudo ($0.8219\pm0.1460$) is statistically indistinguishable from the baseline's ($0.8178\pm0.1215$): pseudo does \emph{not} solve the 1-shot variance problem.
+
+\noindent\textbf{Grid saturation.}
+7/15 MVTec and 7/12 VisA categories hit the grid boundary $\eta{=}0.999$ (Fig.~\ref{fig:selk}): many categories ``want'' to keep more than 99.9\% of the variance, so the default grid's upper bound---inherited from the baseline convention---truncates the search. Extending the grid (e.g., adding $0.9995$) is the most direct methodological improvement, at additional proxy cost.
+
+\noindent\textbf{Accuracy parity, not superiority.}
+On both datasets pseudo ties the baseline within seed noise and does not exceed MP's VisA result ($0.8842\pm0.0060$ vs.\ $0.8976$\,\dag). For practitioners whose only goal is accuracy, MP at zero hyperparameters is the simpler choice. The pseudo criterion's case rests on interpretability (explicit per-category $\eta^\star$, inspectable proxy curves), label-free adaptation, and the diagnostic structure it provides---not on benchmark gains.
+
+\noindent\textbf{Reproduction scope.}
+All conclusions are drawn at DINOv2-Base/$448^2$; whether the fixed threshold's limitation persists at Giant/$672^2$, where absolute accuracy is higher and headroom smaller, remains open. Pseudo also adds one extra PCA fit and $K{\cdot}P$ feature extractions per category ($\sim$seconds on our hardware), which is negligible but nonzero.
+
+\section{Conclusion}
+
+We reproduced SubspaceAD under constrained hardware, quantified the limitation of its globally fixed EV threshold, and evaluated three category-adaptive rank selectors under a strictly controlled protocol. The participation ratio fails outright, the Marchenko--Pastur edge matches the baseline without adapting, and the proposed pseudo-anomaly criterion---CutPaste anomalies, leave-images-out evaluation, AUROC-constrained $d'$ maximization---matches the baseline while being the only selector whose rank genuinely varies per category. We documented the criterion's own variance, its grid saturation, and the four design pitfalls encountered on the way, so that the boundary conditions of label-free rank adaptation are as visible as its benefits. Future work includes widening and adaptively refining the candidate grid, hedging against noisy selections (e.g., soft selection across $\eta$), and testing whether per-category operating points translate into gains at the original Giant/$672^2$ configuration.
+
+{\small
+\bibliographystyle{ieee_fullname}
+\bibliography{refs}
+}
+
+\end{document}
